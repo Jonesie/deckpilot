@@ -54,7 +54,9 @@ systemctl --user enable --now deckpilot.service
 
 echo "==> Menu entry"
 mkdir -p "$HOME/.local/share/applications"
-cat > "$HOME/.local/share/applications/deckpilot.desktop" <<EOF
+# Named after the window's class, capital included, or the COSMIC dock can't match them up.
+rm -f "$HOME/.local/share/applications/deckpilot.desktop"  # its name in earlier versions
+cat > "$HOME/.local/share/applications/Deckpilot.desktop" <<EOF
 [Desktop Entry]
 Name=DeckPilot
 Comment=Assign scripts and apps to Stream Deck buttons

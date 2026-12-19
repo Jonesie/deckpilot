@@ -7,6 +7,7 @@
 Config lives in ~/.config/deckpilot/config.json. The service reloads it
 automatically whenever it changes, so edits in the GUI show up straight away.
 """
+import ctypes
 import json
 import os
 import re
@@ -21,9 +22,10 @@ from pathlib import Path
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "deckpilot"
 CONFIG_FILE = CONFIG_DIR / "config.json"
-DEVICE_FILE = CONFIG_DIR / "device.json"  # written by the service so the GUI knows the layout
+DEVICE_FILE = CONFIG_DIR / "device.json"  # written by the service to tell the GUI about the deck
 
-DEFAULT_CONFIG = {"brightness": 60, "buttons": {}}
+DEFAULT_CONFIG = {"brightness": 60, "pages": [{}]}
+PAGE_ACTIONS = {"next_page": 1, "previous_page": -1}  # button "action" -> pages to move by
 FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
@@ -39,9 +41,11 @@ def load_config():
             cfg = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
         cfg = {}
-    out = dict(DEFAULT_CONFIG, buttons={})
-    out.update(cfg)
-    out.setdefault("buttons", {})
+    out = {**DEFAULT_CONFIG, **cfg}
+    # Configs from before there were pages have a single "buttons" mapping.
+    buttons = out.pop("buttons", None) or {}
+    pages = cfg.get("pages") or [buttons]
+    out["pages"] = [dict(p) for p in pages]
     return out
 
 
@@ -64,7 +68,7 @@ class CosmicWindows:
     DISPLAY, REGISTRY = 1, 2
     NEEDED = {"ext_foreign_toplevel_list_v1": 1, "zcosmic_toplevel_info_v1": 2,
               "zcosmic_toplevel_manager_v1": 1, "wl_seat": 1}
-    ACTIVATE = 2  # zcosmic_toplevel_manager_v1.activate; note that 1 is "close"
+    ACTIVATE, UNMAXIMIZE = 2, 4  # zcosmic_toplevel_manager_v1; note that 1 is "close"
     STATE_ACTIVATED = 2
 
     def __init__(self):
@@ -173,6 +177,11 @@ class CosmicWindows:
     def activate(self, handle):
         self._send(self.bound["zcosmic_toplevel_manager_v1"], self.ACTIVATE,
                    struct.pack("=II", self.windows[handle]["cosmic"], self.bound["wl_seat"]))
+        self._roundtrip()
+
+    def unmaximize(self, handle):
+        self._send(self.bound["zcosmic_toplevel_manager_v1"], self.UNMAXIMIZE,
+                   struct.pack("=I", self.windows[handle]["cosmic"]))
         self._roundtrip()
 
 
@@ -284,76 +293,147 @@ def run_command(command):
         threading.Thread(target=raise_launched, args=(windows, command.strip()), daemon=True).start()
 
 
+# ----------------------------------------------------------- key drawing ---
+def load_font(size):
+    from PIL import ImageFont
+    for path in FONT_CANDIDATES:
+        if os.path.exists(path):
+            return ImageFont.truetype(path, size)
+    return ImageFont.load_default()
+
+
+def draw_arrow(step):
+    """A round arrow icon pointing right (next page) or left (previous page)."""
+    from PIL import Image, ImageDraw
+    img = Image.new("RGBA", (288, 288), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.ellipse([4, 4, 283, 283], fill="#f59e0b")
+    draw.line([(78, 144), (200, 144)], fill="white", width=30)
+    draw.line([(146, 82), (208, 144), (146, 206)], fill="white", width=30, joint="curve")
+    for x, y in [(78, 144), (146, 82), (146, 206)]:
+        draw.ellipse([x - 15, y - 15, x + 14, y + 14], fill="white")
+    return img if step > 0 else img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+
+
+def wrap_label(text, draw, font, width):
+    words, lines, cur = text.split(), [], ""
+    for word in words:
+        trial = (cur + " " + word).strip()
+        if draw.textlength(trial, font=font) <= width or not cur:
+            cur = trial
+        else:
+            lines.append(cur)
+            cur = word
+    if cur:
+        lines.append(cur)
+    return lines[:4]
+
+
+def draw_key(btn, size, page=0, pages=1, pressed=False):
+    """Picture of a key, used for both the deck and the settings window."""
+    from PIL import Image, ImageColor, ImageDraw
+
+    def color(value, default):
+        try:
+            return ImageColor.getrgb(value)[:3]
+        except (AttributeError, TypeError, ValueError):
+            return ImageColor.getrgb(default)
+
+    w, h = size
+    img = Image.new("RGB", (w, h), color(btn.get("color"), "black"))
+    draw = ImageDraw.Draw(img)
+    label = btn.get("label", "")
+    step = PAGE_ACTIONS.get(btn.get("action"))
+    if step and not label and pages > 1:
+        label = f"{page + 1} / {pages}"
+    path = os.path.expanduser(btn.get("icon") or "")
+    has_icon, art, margin = bool(path), None, 4
+    if path and os.path.exists(path):
+        try:
+            art = Image.open(path).convert("RGBA")
+        except Exception:
+            pass  # not an image: show the label alone
+    elif step:
+        has_icon, art, margin = True, draw_arrow(step), 6
+    if art:
+        space = (w - 2 * margin, h - 2 * margin - (18 if label else 0))
+        art.thumbnail(space, Image.Resampling.LANCZOS)
+        img.paste(art, (margin + (space[0] - art.width) // 2, margin + (space[1] - art.height) // 2), art)
+    if label:
+        font = load_font(12 if has_icon else 14)
+        lines = label.split("\\n") if "\\n" in label else wrap_label(label, draw, font, w - 6)
+        line_h = font.size + 2 if hasattr(font, "size") else 12
+        y = h - line_h * len(lines) - 3 if has_icon else (h - line_h * len(lines)) / 2
+        for line in lines:
+            draw.text(((w - draw.textlength(line, font=font)) / 2, y), line, font=font,
+                      fill=color(btn.get("text_color"), "white"))
+            y += line_h
+    if pressed:
+        draw.rectangle([0, 0, w - 1, h - 1], outline="white", width=4)
+    return img
+
+
 # --------------------------------------------------------------- service ---
+def describe(deck):
+    """Details of an open deck, for device.json."""
+    def ask(question):
+        try:
+            return question()
+        except Exception:
+            return ""  # not every model answers everything
+
+    rows, cols = deck.key_layout()
+    info = {"type": deck.deck_type(), "rows": rows, "cols": cols, "keys": deck.key_count(),
+            "serial": ask(deck.get_serial_number), "firmware": ask(deck.get_firmware_version),
+            "usb_id": ask(lambda: f"{deck.vendor_id():04x}:{deck.product_id():04x}"),
+            "touch_keys": deck.touch_key_count(), "dials": deck.dial_count(), "touchscreen": deck.is_touch(),
+            "service_pid": os.getpid()}
+    if deck.is_visual():
+        info["key_pixels"] = list(deck.key_image_format()["size"])
+    return info
+
+
 def run_service():
-    from PIL import Image, ImageDraw, ImageFont
     from StreamDeck.DeviceManager import DeviceManager
     from StreamDeck.ImageHelpers import PILHelper
 
-    def font(size):
-        for path in FONT_CANDIDATES:
-            if os.path.exists(path):
-                return ImageFont.truetype(path, size)
-        return ImageFont.load_default()
-
     def render(deck, btn, pressed=False):
-        bg = btn.get("color") or "#000000"
-        icon = btn.get("icon")
-        label = btn.get("label", "")
-        if icon and os.path.exists(os.path.expanduser(icon)):
-            try:
-                src = Image.open(os.path.expanduser(icon)).convert("RGBA")
-                bottom = 18 if label else 0
-                img = PILHelper.create_scaled_key_image(deck, src, margins=[4, 4, 4 + bottom, 4], background=bg)
-            except Exception:
-                img = PILHelper.create_key_image(deck, background=bg)
-        else:
-            img = PILHelper.create_key_image(deck, background=bg)
-        draw = ImageDraw.Draw(img)
-        w, h = img.size
-        if label:
-            has_icon = bool(icon)
-            f = font(12 if has_icon else 14)
-            lines = label.split("\\n") if "\\n" in label else wrap(label, draw, f, w - 6)
-            line_h = f.size + 2 if hasattr(f, "size") else 12
-            y = h - line_h * len(lines) - 3 if has_icon else (h - line_h * len(lines)) / 2
-            for line in lines:
-                tw = draw.textlength(line, font=f)
-                draw.text(((w - tw) / 2, y), line, font=f, fill=btn.get("text_color", "white"))
-                y += line_h
-        if pressed:
-            draw.rectangle([0, 0, w - 1, h - 1], outline="white", width=4)
+        size = deck.key_image_format()["size"]
+        img = draw_key(btn, size, state["page"], len(state["cfg"]["pages"]), pressed)
         return PILHelper.to_native_key_format(deck, img)
 
-    def wrap(text, draw, f, width):
-        words, lines, cur = text.split(), [], ""
-        for word in words:
-            trial = (cur + " " + word).strip()
-            if draw.textlength(trial, font=f) <= width or not cur:
-                cur = trial
-            else:
-                lines.append(cur)
-                cur = word
-        if cur:
-            lines.append(cur)
-        return lines[:4]
+    state = {"cfg": load_config(), "mtime": 0, "page": 0}
+    images = {}  # (page, key) -> image, so changing page is quick; emptied when the config changes
 
-    state = {"cfg": load_config(), "mtime": 0}
+    def button(key):
+        return state["cfg"]["pages"][state["page"]].get(str(key), {})
 
     def paint_all(deck):
         with deck:
             deck.set_brightness(int(state["cfg"].get("brightness", 60)))
             for k in range(deck.key_count()):
-                deck.set_key_image(k, render(deck, state["cfg"]["buttons"].get(str(k), {})))
+                slot = (state["page"], k)
+                if slot not in images:
+                    images[slot] = render(deck, button(k))
+                deck.set_key_image(k, images[slot])
 
     def on_key(deck, key, down):
-        btn = state["cfg"]["buttons"].get(str(key), {})
-        if not deck.is_visual():
+        if key >= deck.key_count():  # the Neo's two touch buttons, which have no image
+            btn, step = {}, -1 if key == deck.key_count() else 1
+        else:
+            btn = button(key)
+            step = PAGE_ACTIONS.get(btn.get("action"))
+        if step:
             if down:
-                run_command(btn.get("command"))
+                with deck:
+                    state["page"] = (state["page"] + step) % len(state["cfg"]["pages"])
+                    if deck.is_visual():
+                        paint_all(deck)
+                print(f"key {key}: page {state['page'] + 1}", flush=True)
             return
-        with deck:
-            deck.set_key_image(key, render(deck, btn, pressed=down))
+        if deck.is_visual():
+            with deck:
+                deck.set_key_image(key, render(deck, btn, pressed=down))
         if down:
             print(f"key {key}: {btn.get('command', '(unassigned)')}", flush=True)
             try:
@@ -361,39 +441,90 @@ def run_service():
             except Exception as e:
                 print(f"  failed: {e}", flush=True)
 
+    manager = DeviceManager()
+    known = {}  # USB path -> details of each connected deck
+
+    def find_decks():
+        """Connected decks, as {USB path: deck}. Looks inside each new one once, for its serial number."""
+        found = {}
+        for deck in manager.enumerate():
+            path = deck.id()
+            if path not in known:
+                try:
+                    deck.device.open()  # not deck.open(), which would also start listening for keys
+                    try:
+                        details = describe(deck)
+                        known[path] = {**details, "id": details["serial"] or f"USB {path}"}
+                    finally:
+                        deck.device.close()
+                except Exception as e:
+                    print(f"Could not open a deck: {e}", flush=True)
+                    continue
+            found[path] = deck
+        for path in known.keys() - found.keys():
+            del known[path]
+        return found
+
+    def preferred(found):
+        """USB path of the deck chosen in the settings window, if it is connected."""
+        wanted = state["cfg"].get("deck")
+        return next((path for path in found if wanted and known[path]["id"] == wanted), None)
+
+    def report(info, connected):
+        decks = sorted(({"type": d["type"], "id": d["id"]} for d in known.values()), key=lambda d: d["id"])
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = DEVICE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({**info, "connected": connected, "decks": decks}, indent=2))
+        os.replace(tmp, DEVICE_FILE)
+
     print("DeckPilot service starting", flush=True)
     while True:
-        decks = [d for d in DeviceManager().enumerate()]
-        if not decks:
+        found = find_decks()
+        if not found:
             print("No Stream Deck found - retrying in 5s (check USB and udev rule)", flush=True)
             time.sleep(5)
             continue
-        deck = decks[0]
+        path = preferred(found) or next(iter(found))
+        deck, info, switching = found[path], known[path], False
         try:
             deck.open()
             deck.reset()
-            rows, cols = deck.key_layout()
-            info = {"type": deck.deck_type(), "rows": rows, "cols": cols, "keys": deck.key_count(),
-                    "serial": deck.get_serial_number()}
-            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-            DEVICE_FILE.write_text(json.dumps(info, indent=2))
-            print(f"Connected: {info['type']} ({rows}x{cols}) serial {info['serial']}", flush=True)
+            report(info, True)
+            print(f"Connected: {info['type']} ({info['rows']}x{info['cols']}) serial {info['serial']}", flush=True)
+            images.clear()  # a different model may have different key sizes
             if deck.is_visual():
                 paint_all(deck)
             deck.set_key_callback(on_key)
+            ticks = 0
             while deck.connected():
                 try:
                     m = CONFIG_FILE.stat().st_mtime
                 except FileNotFoundError:
                     m = 0
-                if m != state["mtime"]:
+                changed = m != state["mtime"]
+                if changed:
                     state["mtime"] = m
-                    state["cfg"] = load_config()
-                    if deck.is_visual():
-                        paint_all(deck)
+                    with deck:  # key presses arrive on another thread
+                        state["cfg"] = load_config()
+                        state["page"] = min(state["page"], len(state["cfg"]["pages"]) - 1)
+                        images.clear()
+                        if deck.is_visual():
+                            paint_all(deck)
                     print("Config loaded", flush=True)
+                ticks += 1
+                if changed or ticks % 3 == 0:
+                    before = set(known)
+                    found = find_decks()
+                    if set(known) != before and path in known:
+                        report(info, True)
+                    if preferred(found) not in (None, path):
+                        print("Switching deck", flush=True)
+                        switching = True
+                        deck.reset()  # don't leave keys showing that no longer work
+                        break
                 time.sleep(1)
-            print("Deck disconnected", flush=True)
+            if not switching:
+                print("Deck disconnected", flush=True)
         except Exception as e:
             print(f"Device error: {e}", flush=True)
         finally:
@@ -401,35 +532,229 @@ def run_service():
                 deck.close()
             except Exception:
                 pass
-        time.sleep(2)
+            if not switching:
+                known.pop(path, None)  # something else may be plugged in there next
+                report(info, False)
+        if not switching:
+            time.sleep(2)
 
 
 # ------------------------------------------------------------------- GUI ---
+BACK, PANEL, FIELD, LINE = "#111827", "#1f2937", "#0b1220", "#374151"
+TEXT, MUTED, ACCENT = "#e5e7eb", "#9ca3af", "#f59e0b"
+
+
+def apply_theme(root):
+    from tkinter import ttk
+    root.config(bg=BACK)
+    for pattern, value in {
+        "*Toplevel.background": BACK, "*Menu.background": PANEL, "*Menu.foreground": TEXT,
+        "*Menu.activeBackground": ACCENT, "*Menu.activeForeground": BACK, "*Menu.relief": "flat",
+        "*TCombobox*Listbox.background": PANEL, "*TCombobox*Listbox.foreground": TEXT,
+        "*TCombobox*Listbox.selectBackground": ACCENT, "*TCombobox*Listbox.selectForeground": BACK,
+    }.items():
+        root.option_add(pattern, value)
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    style.configure(".", background=BACK, foreground=TEXT, fieldbackground=FIELD, bordercolor=LINE, lightcolor=PANEL,
+                    darkcolor=PANEL, troughcolor=FIELD, insertcolor=TEXT, arrowcolor=TEXT, focuscolor=ACCENT,
+                    selectbackground=ACCENT, selectforeground=BACK)
+    style.map(".", foreground=[("disabled", "#4b5563")])
+    for name in ("TButton", "TMenubutton"):
+        style.configure(name, background=PANEL, padding=(12, 6), relief="flat")
+        style.map(name, background=[("disabled", BACK), ("pressed", ACCENT), ("active", LINE)],
+                  foreground=[("disabled", "#4b5563"), ("pressed", BACK)])
+    style.configure("Offer.TButton", background="#45341a", foreground="#fbbf24")
+    style.configure("Accent.TButton", background=ACCENT, foreground=BACK)
+    style.map("Accent.TButton", background=[("pressed", "#d97706"), ("active", "#fbbf24")])
+    for name in ("TEntry", "TCombobox"):
+        style.configure(name, padding=5)
+        style.map(name, fieldbackground=[("disabled", BACK), ("readonly", PANEL)], foreground=[("disabled", "#4b5563")],
+                  selectbackground=[("readonly", PANEL)], selectforeground=[("readonly", TEXT)],
+                  bordercolor=[("focus", ACCENT)])
+    style.configure("Horizontal.TScale", background=ACCENT, troughcolor=FIELD)
+    style.map("Horizontal.TScale", background=[("active", "#fbbf24")])
+    style.configure("Muted.TLabel", foreground=MUTED)
+
+
+class X11Window:
+    """The few window manager requests that Tk has no calls for."""
+
+    def __init__(self, root):
+        self.x = ctypes.CDLL("libX11.so.6")
+        self.x.XOpenDisplay.restype = ctypes.c_void_p
+        self.x.XInternAtom.restype = self.x.XDefaultRootWindow.restype = ctypes.c_ulong
+        self.display = ctypes.c_void_p(self.x.XOpenDisplay(None))
+        if not self.display:
+            raise OSError("no X display")
+        # Window managers see the wrapper Tk puts around root. Ask X for it, as
+        # wm_frame() is wrong until the window has been shown.
+        top, parent, children, count = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_void_p(), ctypes.c_uint()
+        self.x.XQueryTree(self.display, ctypes.c_ulong(root.winfo_id()), ctypes.byref(top), ctypes.byref(parent),
+                          ctypes.byref(children), ctypes.byref(count))
+        if parent.value in (0, top.value):
+            raise OSError("window has no wrapper")
+        self.window = parent.value
+
+    def _atom(self, name):
+        return ctypes.c_ulong(self.x.XInternAtom(self.display, name, 0))
+
+    def remove_title_bar(self):
+        hints = (ctypes.c_long * 5)(2, 0, 0, 0, 0)  # only "decorations" is set, to none
+        atom = self._atom(b"_MOTIF_WM_HINTS")
+        self.x.XChangeProperty(self.display, ctypes.c_ulong(self.window), atom, atom, 32, 0, hints, 5)
+        self.x.XSync(self.display, 0)
+
+    def start_move(self, x, y):
+        """Let the window manager drag the window until the mouse button is released."""
+        class ClientMessage(ctypes.Structure):
+            _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                        ("display", ctypes.c_void_p), ("window", ctypes.c_ulong), ("message_type", ctypes.c_ulong),
+                        ("format", ctypes.c_int), ("data", ctypes.c_long * 5), ("pad", ctypes.c_long * 24)]
+
+        event = ClientMessage(type=33, window=self.window, message_type=self._atom(b"_NET_WM_MOVERESIZE").value,
+                              format=32, data=(x, y, 8, 1, 1))  # 8: move, button 1, from an application
+        root = ctypes.c_ulong(self.x.XDefaultRootWindow(self.display))
+        self.x.XSendEvent(self.display, root, 0, ctypes.c_long(0x180000), ctypes.byref(event))
+        self.x.XSync(self.display, 0)
+
+
 def run_gui():
+    """Show the settings window. Returns True if it should be shown again, for a different deck."""
     import tkinter as tk
     from tkinter import colorchooser, filedialog, messagebox, ttk
+    from PIL import Image, ImageDraw, ImageTk
 
     cfg = load_config()
     try:
         dev = json.loads(DEVICE_FILE.read_text())
         rows, cols, title = dev["rows"], dev["cols"], dev["type"]
     except Exception:
-        rows, cols, title = 3, 5, "Stream Deck (not detected yet - start the service)"
+        dev, rows, cols, title = {}, 3, 5, "No deck detected yet - start the service"
+    decks = dev.get("decks") or []
+    key_size = tuple(dev.get("key_pixels") or (96, 96))
 
     root = tk.Tk(className="Deckpilot")  # matches StartupWMClass in the .desktop file
     root.title("DeckPilot")
-    try:
-        root.iconphoto(True, tk.PhotoImage(file=Path(__file__).with_name("deckpilot.png")))
-    except tk.TclError:
-        pass  # icon not installed
-    ttk.Label(root, text=title, font=("TkDefaultFont", 11, "bold")).grid(row=0, column=0, columnspan=cols, pady=(10, 4))
-    tiles = {}
+    root.resizable(False, False)
+    apply_theme(root)
 
-    def refresh(k):
-        b = cfg["buttons"].get(str(k), {})
-        tiles[k].config(text=b.get("label") or ("•" if b.get("command") else "+"),
-                        bg=b.get("color") or "#222222", fg=b.get("text_color", "white"),
-                        activebackground=b.get("color") or "#333333")
+    def stay_fixed(event):
+        """COSMIC shows a maximise button even on fixed-size windows, and obeys it, so undo that."""
+        if event.widget is not root or not root.attributes("-zoomed"):
+            return
+        try:
+            windows = CosmicWindows()
+        except OSError:
+            return
+        try:
+            for handle, w in windows.windows.items():
+                if w["app_id"] == root.winfo_class():
+                    windows.unmaximize(handle)
+        except OSError:
+            pass
+        finally:
+            windows.close()
+
+    root.bind("<Configure>", stay_fixed)
+    header = tk.Frame(root, bg=PANEL)
+    header.grid(row=0, column=0, columnspan=cols, sticky="ew")
+    tk.Frame(root, bg=ACCENT, height=2).grid(row=1, column=0, columnspan=cols, sticky="ew", pady=(0, 10))
+    parts = [header]
+    try:
+        icon = Image.open(Path(__file__).with_name("deckpilot.png"))
+        pictures = [ImageTk.PhotoImage(icon), ImageTk.PhotoImage(icon.resize((28, 28), Image.Resampling.LANCZOS))]
+        root.iconphoto(True, pictures[0])
+        parts.append(tk.Label(header, image=pictures[1], bg=PANEL))
+    except OSError:
+        pass  # icon not installed
+    parts.append(tk.Label(header, text="DeckPilot", font=("TkDefaultFont", 12, "bold"), bg=PANEL, fg=TEXT))
+    if len(decks) < 2:
+        parts.append(tk.Label(header, text=title, bg=PANEL, fg=MUTED))
+    for part in parts[1:]:
+        part.pack(side="left", padx=(10, 0), pady=8)
+    if len(decks) > 1:
+        deck_select = ttk.Combobox(header, state="readonly", width=32,
+                                   values=[f"{d['type']} ({d['id']})" for d in decks])
+        ids = [d["id"] for d in decks]
+        if dev.get("id") in ids:
+            deck_select.current(ids.index(dev["id"]))
+        deck_select.pack(side="left", padx=(12, 48), pady=6)
+
+        def choose_deck(_):
+            sync()
+            cfg["deck"] = ids[deck_select.current()]
+            save_config(cfg)  # the service switches, and then watch() notices
+
+        deck_select.bind("<<ComboboxSelected>>", choose_deck)
+    if "COSMIC" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper():
+        # COSMIC's title bar always has a maximise button, so use the header as one instead.
+        try:
+            root.withdraw()  # COSMIC only looks at this when the window first appears
+            root.update()
+            x11 = X11Window(root)
+            x11.remove_title_bar()
+        except OSError:
+            pass
+        else:
+            for part in parts:
+                part.bind("<ButtonPress-1>", lambda e: x11.start_move(e.x_root, e.y_root))
+            tk.Button(header, text="✕", command=root.destroy, relief="flat", bd=0, highlightthickness=0, padx=14,
+                      bg=PANEL, fg=TEXT, activebackground="#ef4444", activeforeground="white"
+                      ).place(relx=1, rely=0, relheight=1, anchor="ne")
+    tiles = {}
+    view = {"page": 0, "landed": None}  # landed: (page, key) just moved from another page
+    ARROWS = {"next_page": "→", "previous_page": "←"}
+
+    def buttons():
+        """The keys on the page being shown."""
+        return cfg["pages"][view["page"]]
+
+    images = {}  # what a tile shows -> its picture
+
+    def tile_image(b, look="", scale=1):
+        """A key as it looks on the deck. look is "", "hover", "offer" or "target"."""
+        icon = os.path.expanduser(b.get("icon") or "")
+        stamp = os.path.getmtime(icon) if os.path.exists(icon) else None
+        n, count = view["page"], len(cfg["pages"])
+        slot = (json.dumps(b, sort_keys=True), stamp, n, count, look, scale)
+        if slot not in images:
+            if len(images) > 600:
+                images.clear()
+            (w, h), x = key_size, 3  # x: draw the edges larger, then shrink, to smooth them
+            img = draw_key(b or {"color": "#172033"}, key_size, n, count)
+            if not (b.get("label") or b.get("icon") or b.get("action")):
+                mark = ImageDraw.Draw(img)  # nothing to see on the deck, so say if it's free or just unlabelled
+                if b.get("command"):
+                    mark.ellipse([w / 2 - 4, h / 2 - 4, w / 2 + 4, h / 2 + 4], fill=MUTED)
+                else:
+                    plus = TEXT if look == "hover" else "#475569"
+                    mark.line([w / 2 - 8, h / 2, w / 2 + 8, h / 2], fill=plus, width=2)
+                    mark.line([w / 2, h / 2 - 8, w / 2, h / 2 + 8], fill=plus, width=2)
+            if look == "target":
+                img = Image.blend(img, Image.new("RGB", img.size, ACCENT), 0.25)
+            shape = [x, x, w * x - x - 1, h * x - x - 1]
+            mask = Image.new("L", (w * x, h * x), 0)
+            ImageDraw.Draw(mask).rounded_rectangle(shape, 14 * x, fill=255)
+            edge = Image.new("RGBA", mask.size, (0, 0, 0, 0))
+            outline, width = {"hover": (MUTED, 2), "offer": (ACCENT, 2), "target": (ACCENT, 5)}.get(look, (LINE, 1))
+            ImageDraw.Draw(edge).rounded_rectangle(shape, 14 * x, outline=outline, width=width * x)
+            mask, edge = (i.resize((w, h), Image.Resampling.LANCZOS) for i in (mask, edge))
+            img = Image.composite(img, Image.new("RGB", (w, h), BACK), mask)
+            img.paste(edge, (0, 0), edge)
+            if scale != 1:
+                img = img.resize((round(w * scale), round(h * scale)), Image.Resampling.LANCZOS)
+            images[slot] = ImageTk.PhotoImage(img)
+        return images[slot]
+
+    def refresh(k, look=""):
+        b = buttons().get(str(k), {})
+        if not look and view["landed"] == (view["page"], k):
+            look = "target"
+        picture = tile_image(b, look)
+        tiles[k].picture = picture  # Tk needs a reference kept
+        tiles[k].config(image=picture,
+                        text=b.get("label") or ARROWS.get(b.get("action")) or ("•" if b.get("command") else "+"))
 
     seen = {"mtime": None}
 
@@ -447,35 +772,199 @@ def run_gui():
         latest = load_config()
         cfg.clear()
         cfg.update(latest)
-        for k in tiles:
-            refresh(k)
+        show_page(view["page"])
         if cfg.get("brightness") != old_brightness:
             bright.set(int(cfg.get("brightness", 60)))
+
+    def show_page(n):
+        count = len(cfg["pages"])
+        view["page"] = max(0, min(n, count - 1))
+        page_select["values"] = [f"Page {i + 1} of {count}" for i in range(count)]
+        page_select.current(view["page"])
+        for button, usable in [(page_prev, view["page"] > 0), (page_next, view["page"] < count - 1),
+                               (page_delete, count > 1)]:
+            button.state(["!disabled" if usable else "disabled"])
+        for k in tiles:
+            refresh(k)
+
+    def append_page():
+        # Page keys come along, so there is always a way off the new page.
+        cfg["pages"].append({k: dict(b) for k, b in buttons().items() if b.get("action") in PAGE_ACTIONS})
+
+    def add_page():
+        sync()
+        append_page()
+        save_config(cfg)
+        show_page(len(cfg["pages"]) - 1)
+
+    def delete_page():
+        sync()
+        n = view["page"]
+        used = [b for b in buttons().values() if b.get("action") not in PAGE_ACTIONS]
+        if len(cfg["pages"]) < 2 or used and not messagebox.askyesno(
+                "Delete page", f"Delete page {n + 1} and the {len(used)} key(s) on it?", parent=root):
+            return
+        del cfg["pages"][n]
+        save_config(cfg)
+        show_page(n)
+
+    def move_to_page(k, n):
+        """Move a key to page n, or to a new page if n is one past the last.
+
+        It keeps its position if that is free there, otherwise it takes the first
+        free key. Nothing is overwritten: if the page is full the key stays put.
+        """
+        sync()
+        if str(k) not in buttons() or n == view["page"] or n > len(cfg["pages"]):
+            return
+        if n == len(cfg["pages"]):
+            append_page()
+        target = cfg["pages"][n]
+        spot = next((i for i in [k, *range(rows * cols)] if str(i) not in target), None)
+        if spot is None:
+            messagebox.showinfo("Page full", f"Page {n + 1} has no free keys, so nothing was moved.", parent=root)
+            return
+        target[str(spot)] = buttons().pop(str(k))
+        save_config(cfg)
+        view["landed"] = landed = (n, spot)  # outline it for a moment
+        show_page(n)
+
+        def settle():
+            if view["landed"] == landed:
+                view["landed"] = None
+                refresh(spot)
+
+        root.after(1500, settle)
+
+    def show_info():
+        try:
+            dev = json.loads(DEVICE_FILE.read_text())
+        except (OSError, ValueError):
+            messagebox.showinfo("Deck info", "No Stream Deck has been connected yet.", parent=root)
+            return
+        try:
+            running = b"deckpilot" in Path(f"/proc/{int(dev['service_pid'])}/cmdline").read_bytes()
+        except (OSError, KeyError, ValueError):
+            running = False
+        status = ("Connected" if dev.get("connected") else "Not connected") if running else "DeckPilot service not running"
+        pixels = dev.get("key_pixels")
+        details = [
+            ("Model", dev.get("type")),
+            ("Status", status),
+            ("Keys", f"{dev.get('keys')} ({dev.get('rows')} rows of {dev.get('cols')})"),
+            ("Key images", f"{pixels[0]} × {pixels[1]} pixels" if pixels else "None"),
+            ("Touch buttons", dev.get("touch_keys")),
+            ("Dials", f"{dev['dials']} (not supported yet)" if dev.get("dials") else None),
+            ("Touchscreen", "Yes (not supported yet)" if dev.get("touchscreen") else None),
+            ("Serial number", dev.get("serial")),
+            ("Firmware", dev.get("firmware")),
+            ("USB ID", dev.get("usb_id")),
+        ]
+        details = [(name, str(value)) for name, value in details if value]
+        win = tk.Toplevel(root)
+        win.title("Deck info")
+        win.transient(root)
+        for i, (name, value) in enumerate(details):
+            ttk.Label(win, text=name, style="Muted.TLabel").grid(row=i, column=0, sticky="w", padx=(16, 12), pady=3)
+            ttk.Label(win, text=value).grid(row=i, column=1, sticky="w", padx=(0, 16), pady=3)
+
+        def copy():
+            root.clipboard_clear()
+            root.clipboard_append("\n".join(f"{name}: {value}" for name, value in details))
+
+        bar = ttk.Frame(win)
+        bar.grid(row=len(details), column=0, columnspan=2, pady=12)
+        ttk.Button(bar, text="Copy", command=copy).pack(side="left", padx=4)
+        ttk.Button(bar, text="Close", command=win.destroy).pack(side="left", padx=4)
+        win.bind("<Escape>", lambda _e: win.destroy())
+
+    reload = {"wanted": False}
+
+    def deck_changed():
+        """Whether the service now reports a different deck, or different choices."""
+        try:
+            now = json.loads(DEVICE_FILE.read_text())
+        except (OSError, ValueError):
+            return False
+        return now.get("connected", True) and any(
+            now.get(key) != dev.get(key) for key in ("type", "id", "rows", "cols", "key_pixels", "decks"))
 
     def watch():
         if drag["from"] is None:  # don't move keys around under the pointer
             sync()
+            if not any(isinstance(w, tk.Toplevel) for w in root.winfo_children()) and deck_changed():
+                reload["wanted"] = True
+                root.destroy()
+                return
         root.after(1000, watch)
 
     # Drag a key onto another to move it there; if that key is in use, they swap.
-    drag = {"from": None, "to": None, "active": False}
+    # Drag it onto a page button, or a next/previous page key, to move it to that page.
+    # "to" is a key number or page button.
+    drag = {"from": None, "to": None, "active": False, "offers": []}
 
     def highlight(k, on):
-        color = "#ffb000" if on else root.cget("bg")
-        tiles[k].config(highlightbackground=color, highlightcolor=color if on else "black")
+        if k in (page_prev, page_next):
+            k.state(["pressed" if on else "!pressed"])
+            return
+        refresh(k, "target" if on else "offer" if k in drag["offers"] else "")
 
-    def drag_start(k):
-        drag.update({"from": k, "to": None, "active": False})
+    def offer_pages(src):
+        """Light up everything that would take the dragged key to another page."""
+        if len(cfg["pages"]) < 2 or buttons()[str(src)].get("action") in PAGE_ACTIONS:
+            return
+        drag["offers"] = [k for k in tiles if buttons().get(str(k), {}).get("action") in PAGE_ACTIONS]
+        drag["offers"] += [button for button in (page_prev, page_next) if button.instate(["!disabled"])]
+        for item in drag["offers"]:
+            if item in (page_prev, page_next):
+                item.config(style="Offer.TButton")
+            else:
+                refresh(item, "offer")
+
+    def withdraw_offers():
+        offers, drag["offers"] = drag["offers"], []
+        for item in offers:
+            if item in (page_prev, page_next):
+                item.config(style="TButton")
+            else:
+                refresh(item)
+
+    def hover(k, on):
+        if drag["from"] is None:
+            refresh(k, "hover" if on else "")
+
+    ghost = tk.Label(root, bd=0, bg=BACK)  # the key being dragged, following the pointer
+
+    def drag_start(k, event):
+        drag.update({"from": k, "to": None, "active": False, "grip": (event.x, event.y)})
+
+    def under_pointer(event):
+        """The key number or page button at the pointer, looking through the dragged key."""
+        for item, widget in [*tiles.items(), (page_prev, page_prev), (page_next, page_next)]:
+            x, y = event.x_root - widget.winfo_rootx(), event.y_root - widget.winfo_rooty()
+            if 0 <= x < widget.winfo_width() and 0 <= y < widget.winfo_height():
+                return item
+        return None
 
     def drag_motion(event):
         src = drag["from"]
-        if src is None or str(src) not in cfg["buttons"]:
+        if src is None or str(src) not in buttons():
             return
-        over = root.winfo_containing(event.x_root, event.y_root)
-        target = next((k for k, t in tiles.items() if t is over), None)
+        target = under_pointer(event)
+        if target in (page_prev, page_next) and (
+                target.instate(["disabled"]) or buttons()[str(src)].get("action") in PAGE_ACTIONS):
+            target = None
         if target != src and not drag["active"]:
             drag["active"] = True
             tiles[src].config(cursor="fleur")
+            # Pick the whole key up: it follows the pointer and leaves an empty space behind.
+            ghost.config(image=tile_image(buttons()[str(src)], "hover"))
+            tiles[src].config(image=tile_image({}))
+            offer_pages(src)
+            ghost.lift()
+        if drag["active"]:
+            ghost.place(x=event.x_root - root.winfo_rootx() - drag["grip"][0],
+                        y=event.y_root - root.winfo_rooty() - drag["grip"][1])
         if target == src:
             target = None
         if target != drag["to"]:
@@ -491,20 +980,30 @@ def run_gui():
         if not drag["active"]:
             return
         tiles[src].config(cursor="")
+        ghost.place_forget()
+        withdraw_offers()
+        refresh(src)
         # Tk may still fire the tile's click after this, so edit() ignores it until idle.
         root.after_idle(lambda: drag.update({"active": False}))
         if dst is None:
             return
         highlight(dst, False)
-        dragged = cfg["buttons"].get(str(src))
+        if dst in (page_prev, page_next):
+            move_to_page(src, view["page"] + (1 if dst is page_next else -1))
+            return
+        dragged = buttons().get(str(src), {})
+        step = PAGE_ACTIONS.get(buttons().get(str(dst), {}).get("action"))
+        if step and dragged.get("action") not in PAGE_ACTIONS and len(cfg["pages"]) > 1:
+            move_to_page(src, (view["page"] + step) % len(cfg["pages"]))  # wraps around, as on the deck
+            return
         sync()
-        buttons = cfg["buttons"]
-        if buttons.get(str(src)) != dragged:
+        keys = buttons()
+        if keys.get(str(src)) != dragged:
             return  # the key was changed elsewhere mid-drag
-        moved, displaced = buttons.pop(str(src)), buttons.pop(str(dst), None)
-        buttons[str(dst)] = moved
+        moved, displaced = keys.pop(str(src)), keys.pop(str(dst), None)
+        keys[str(dst)] = moved
         if displaced:
-            buttons[str(src)] = displaced
+            keys[str(src)] = displaced
         save_config(cfg)
         refresh(src)
         refresh(dst)
@@ -512,18 +1011,26 @@ def run_gui():
     def edit(k):
         if drag["active"]:
             return
-        b = dict(cfg["buttons"].get(str(k), {}))
+        b = dict(buttons().get(str(k), {}))
         win = tk.Toplevel(root)
         win.title(f"Key {k + 1}")
         win.transient(root)
         win.grab_set()
         fields = {}
+        actions = {"Run a command": None, "Next page": "next_page", "Previous page": "previous_page"}
+        action = tk.StringVar(value=next((n for n, a in actions.items() if a == b.get("action")), "Run a command"))
+        ttk.Label(win, text="When pressed").grid(row=0, column=0, sticky="w", padx=8, pady=4)
+        chooser = ttk.Combobox(win, textvariable=action, values=list(actions), state="readonly")
+        chooser.grid(row=0, column=1, sticky="w", padx=4, pady=4)
         for i, (name, key) in enumerate([("Label", "label"), ("Command / script / app", "command"),
-                                          ("Icon (PNG/JPG)", "icon"), ("Background colour", "color")]):
+                                          ("Icon (PNG/JPG)", "icon"), ("Background colour", "color")], 1):
             ttk.Label(win, text=name).grid(row=i, column=0, sticky="w", padx=8, pady=4)
             var = tk.StringVar(value=b.get(key, "#000000" if key == "color" else ""))
-            ttk.Entry(win, textvariable=var, width=48).grid(row=i, column=1, padx=4, pady=4)
+            entry = ttk.Entry(win, textvariable=var, width=48)
+            entry.grid(row=i, column=1, padx=4, pady=4)
             fields[key] = var
+            if key == "command":
+                command_entry = entry
 
         def browse_cmd():
             p = filedialog.askopenfilename(parent=win, title="Choose a script, program or .desktop file",
@@ -543,58 +1050,122 @@ def run_gui():
             if c:
                 fields["color"].set(c)
 
-        ttk.Button(win, text="Browse…", command=browse_cmd).grid(row=1, column=2, padx=4)
-        ttk.Button(win, text="Browse…", command=browse_icon).grid(row=2, column=2, padx=4)
-        ttk.Button(win, text="Pick…", command=pick_color).grid(row=3, column=2, padx=4)
-        ttk.Label(win, foreground="grey", text="e.g.  firefox   ·   ~/scripts/backup.sh   ·   "
+        command_browse = ttk.Button(win, text="Browse…", command=browse_cmd)
+        command_browse.grid(row=2, column=2, padx=4)
+        ttk.Button(win, text="Browse…", command=browse_icon).grid(row=3, column=2, padx=4)
+        ttk.Button(win, text="Pick…", command=pick_color).grid(row=4, column=2, padx=4)
+        ttk.Label(win, style="Muted.TLabel", text="e.g.  firefox   ·   ~/scripts/backup.sh   ·   "
                   "xdotool key ctrl+alt+t   ·   /usr/share/applications/code.desktop").grid(
-            row=4, column=0, columnspan=3, padx=8, sticky="w")
+            row=5, column=0, columnspan=4, padx=8, pady=(4, 0), sticky="w")
 
-        def save():
+        def entered():
             data = {k2: v.get().strip() for k2, v in fields.items() if v.get().strip()}
             if data.get("color") == "#000000" and len(data) == 1:
                 data = {}
+            if actions[action.get()]:
+                data.pop("command", None)
+                data["action"] = actions[action.get()]
+            return data
+
+        preview = ttk.Label(win)
+        preview.grid(row=0, column=3, rowspan=5, padx=(16, 20), pady=(16, 8))
+
+        def show_preview(*_):
+            data = entered()
+            if data and "text_color" in b:
+                data["text_color"] = b["text_color"]
+            preview.picture = tile_image(data, scale=1.5)
+            preview.config(image=preview.picture)
+
+        for var in (action, *fields.values()):
+            var.trace_add("write", show_preview)
+        show_preview()
+
+        def save():
+            data, chosen = entered(), actions[action.get()]
             sync()
             if data:
                 # Keep properties the dialog has no field for, such as text_color.
-                extra = {k2: v for k2, v in cfg["buttons"].get(str(k), {}).items() if k2 not in fields}
-                cfg["buttons"][str(k)] = {**extra, **data}
+                extra = {k2: v for k2, v in buttons().get(str(k), {}).items() if k2 not in fields and k2 != "action"}
+                buttons()[str(k)] = {**extra, **data}
+                if chosen and chosen != b.get("action"):
+                    # Offer the new page key on the other pages too, wherever that key is free.
+                    for page in cfg["pages"]:
+                        page.setdefault(str(k), dict(buttons()[str(k)]))
             else:
-                cfg["buttons"].pop(str(k), None)
+                buttons().pop(str(k), None)
             save_config(cfg)
             refresh(k)
             win.destroy()
 
+        def save_and_move(n):
+            save()
+            move_to_page(k, n)
+
         def clear():
             sync()
-            cfg["buttons"].pop(str(k), None)
+            buttons().pop(str(k), None)
             save_config(cfg)
             refresh(k)
             win.destroy()
 
         bar = ttk.Frame(win)
-        bar.grid(row=5, column=0, columnspan=3, pady=10)
-        ttk.Button(bar, text="Test", command=lambda: run_command(fields["command"].get())).pack(side="left", padx=4)
+        bar.grid(row=6, column=0, columnspan=4, pady=12)
+        test = ttk.Button(bar, text="Test", command=lambda: run_command(fields["command"].get()))
+        test.pack(side="left", padx=4)
+
+        move = ttk.Menubutton(bar, text="Move to page")
+        move["menu"] = menu = tk.Menu(move, tearoff=False)
+        for n in range(len(cfg["pages"]) + 1):
+            if n != view["page"]:
+                menu.add_command(label=f"Page {n + 1}" if n < len(cfg["pages"]) else "New page",
+                                 command=lambda n=n: save_and_move(n))
+        move.pack(side="left", padx=4)
+
+        def action_changed(_=None):
+            move.state(["disabled" if actions[action.get()] else "!disabled"])  # these are on every page
+            for widget in (command_entry, command_browse, test):
+                widget.state(["disabled" if actions[action.get()] else "!disabled"])
+
+        chooser.bind("<<ComboboxSelected>>", action_changed)
+        action_changed()
         ttk.Button(bar, text="Clear", command=clear).pack(side="left", padx=4)
         ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="left", padx=4)
-        ttk.Button(bar, text="Save", command=save).pack(side="left", padx=4)
+        ttk.Button(bar, text="Save", command=save, style="Accent.TButton").pack(side="left", padx=4)
 
     for k in range(rows * cols):
         r, c = divmod(k, cols)
-        t = tk.Button(root, width=9, height=4, wraplength=80, relief="flat", font=("TkDefaultFont", 9, "bold"),
-                      highlightthickness=2, highlightbackground=root.cget("bg"),
+        t = tk.Button(root, relief="flat", bd=0, highlightthickness=0, bg=BACK, activebackground=BACK,
                       command=lambda k=k: edit(k))
-        t.bind("<ButtonPress-1>", lambda _e, k=k: drag_start(k))
+        t.bind("<Enter>", lambda _e, k=k: hover(k, True))
+        t.bind("<Leave>", lambda _e, k=k: hover(k, False))
+        t.bind("<ButtonPress-1>", lambda e, k=k: drag_start(k, e))
         t.bind("<B1-Motion>", drag_motion)
         t.bind("<ButtonRelease-1>", drag_end)
-        t.grid(row=r + 1, column=c, padx=4, pady=4)
+        t.grid(row=r + 2, column=c, padx=(12 if c == 0 else 4, 12 if c == cols - 1 else 4), pady=4)
         tiles[k] = t
-        refresh(k)
+
+    pf = ttk.Frame(root)
+    pf.grid(row=rows + 2, column=0, columnspan=cols, padx=12, pady=(12, 0))
+    page_prev = ttk.Button(pf, text="◀", width=3, command=lambda: show_page(view["page"] - 1))
+    page_next = ttk.Button(pf, text="▶", width=3, command=lambda: show_page(view["page"] + 1))
+    page_delete = ttk.Button(pf, text="Delete page", command=delete_page)
+    page_prev.pack(side="left")
+    page_select = ttk.Combobox(pf, state="readonly", width=13, justify="center")
+    page_select.bind("<<ComboboxSelected>>", lambda _e: show_page(page_select.current()))
+    page_select.pack(side="left", padx=8)
+    page_next.pack(side="left")
+    ttk.Button(pf, text="Add page", command=add_page).pack(side="left", padx=(16, 4))
+    page_delete.pack(side="left")
+    show_page(0)
 
     bf = ttk.Frame(root)
-    bf.grid(row=rows + 1, column=0, columnspan=cols, pady=10)
-    ttk.Label(bf, text="Brightness").pack(side="left")
+    bf.grid(row=rows + 3, column=0, columnspan=cols, padx=12, pady=12)
+    ttk.Label(bf, text="Brightness", style="Muted.TLabel").pack(side="left")
     bright = tk.IntVar(value=int(cfg.get("brightness", 60)))
+    percent = ttk.Label(bf, width=5)
+    bright.trace_add("write", lambda *_: percent.config(text=f"{bright.get()}%"))
+    bright.set(bright.get())
 
     def set_bright(_=None):
         value = bright.get()
@@ -605,9 +1176,13 @@ def run_gui():
 
     s = ttk.Scale(bf, from_=0, to=100, variable=bright, length=200, command=lambda v: bright.set(int(float(v))))
     s.pack(side="left", padx=8)
+    percent.pack(side="left")
     s.bind("<ButtonRelease-1>", set_bright)
+    ttk.Button(bf, text="Deck info", command=show_info).pack(side="left", padx=(8, 0))
     watch()
+    root.deiconify()
     root.mainloop()
+    return reload["wanted"]
 
 
 if __name__ == "__main__":
@@ -615,7 +1190,8 @@ if __name__ == "__main__":
     if mode == "run":
         run_service()
     elif mode == "config":
-        run_gui()
+        while run_gui():
+            pass
     else:
         print(__doc__)
         sys.exit(1)
