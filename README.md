@@ -103,6 +103,12 @@ Your keys are stored in `~/.config/deckpilot/config.json`. You can edit it by ha
 - Apps don't open from the keys: run `systemctl --user import-environment DISPLAY WAYLAND_DISPLAY` and then `systemctl --user restart deckpilot`.
 - To stop it: `systemctl --user disable --now deckpilot`.
 
+## Support
+
+If DeckPilot is useful to you, you can [buy me a coffee](https://www.buymeacoffee.com/jonesie).
+
+<a href="https://www.buymeacoffee.com/jonesie"><img src="https://img.buymeacoffee.com/button-api/?text=Buy%20me%20a%20coffee&amp;emoji=&amp;slug=jonesie&amp;button_colour=FFDD00&amp;font_colour=000000&amp;font_family=Lato&amp;outline_colour=000000&amp;coffee_colour=ffffff" alt="Buy me a coffee" height="48"></a>
+
 ## License
 
 [MIT](LICENSE)
