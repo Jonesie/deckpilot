@@ -4,6 +4,8 @@
 
 Assign apps, scripts and websites to your Elgato Stream Deck buttons on Linux.
 
+![A Stream Deck XL running DeckPilot, with keys for apps and websites](docs/stream-deck.jpg)
+
 - Click a key to set its label, command, icon and colour
 - Drag keys to rearrange them
 - Runs in the background and starts when you log in
